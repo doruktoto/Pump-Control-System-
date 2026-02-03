@@ -1,0 +1,296 @@
+// Simple Syringe Pump - ESP32-S3 + TMC2209
+// Displays motor current in Serial Plotter
+// Pin assignments from wiring diagram
+
+/*
+ * IMPORTANT: Arduino IDE Board Settings
+ * ======================================
+ * Board: "ESP32S3 Dev Module"
+ * USB CDC On Boot: "Enabled"
+ * Flash Size: "4MB (32Mb)" or larger
+ * Partition Scheme: "Default 4MB with spiffs (1.2MB APP/1.5MB SPIFFS)"
+ * 
+ * If you get partition errors:
+ * Tools -> Partition Scheme -> Select any option (try "Default 4MB with spiffs")
+ */
+
+#include <TMC2209.h>
+
+// ============================================================================
+// PIN DEFINITIONS (ESP32-S3)
+// ============================================================================
+#define STEP_PIN 12         // GPIO12 - Stepper STEP signal
+#define DIR_PIN 13          // GPIO13 - Stepper DIR signal
+#define EN_PIN 4            // GPIO4 - TMC2209 Enable (LOW = enabled, Shared)
+
+#define UART_TX 17          // GPIO17 - UART TX (Shared for all drivers)
+#define UART_RX 16          // GPIO16 - UART RX (Shared for all drivers)
+
+// ============================================================================
+// TMC2209 CONFIGURATION
+// ============================================================================
+#define DRIVER_ADDRESS 0b00     // MS1=GND, MS2=GND for Driver 1
+#define R_SENSE 0.11f           // Sense resistor (0.11Ω typical)
+#define MOTOR_RMS_CURRENT 800   // Motor RMS current in mA (adjust for your motor)
+#define MICROSTEPS 54           // Microstepping mode
+
+// ============================================================================
+// SYRINGE PUMP CALIBRATION
+// ============================================================================
+#define STEPS_PER_ML 	11450*4    // CALIBRATED AFTER BENCHMARKING
+// Calculate: (200 steps/rev × 16 microsteps) / (2mm pitch × 165.13 mm² area)
+
+// ============================================================================
+// GLOBAL OBJECTS
+// ============================================================================
+// ESP32 has multiple hardware serial ports - use Serial2
+HardwareSerial & serial_stream = Serial2;
+TMC2209 driver;
+
+// ============================================================================
+// STATE VARIABLES
+// ============================================================================
+float target_flow_rate = 0.0;       // Target flow rate in mL/min
+bool pump_running = false;
+float total_volume_dispensed = 0.0;
+bool pump_direction_fill = true;    // true = fill (forward), false = discharge (reverse)
+
+// Stepping control
+uint32_t step_interval_us = 0;      // Microseconds between steps
+uint32_t last_step_time = 0;        // Last step timestamp
+bool step_pin_state = LOW;          // Current step pin state
+
+// ============================================================================
+// SETUP
+// ============================================================================
+void setup() {
+  // Initialize USB Serial for debugging
+  Serial.begin(115200);
+  delay(1000);  // Give Serial time to initialize
+  Serial.println("\n=== ESP32-S3 Syringe Pump ===");
+  
+  // Initialize TMC2209 UART on Serial2
+  // ESP32 Serial2: default RX=16, TX=17 (matches your wiring!)
+  serial_stream.begin(115200, SERIAL_8N1, UART_RX, UART_TX);
+  driver.setup(serial_stream, 115200, TMC2209::SERIAL_ADDRESS_0);
+  
+  // Configure TMC2209
+  driver.setRunCurrent(MOTOR_RMS_CURRENT);
+  driver.setMicrostepsPerStep(MICROSTEPS);
+  driver.enableCoolStep();
+  driver.enableStealthChop();
+  driver.enable();
+  
+  delay(100);
+  
+  // Verify UART communication
+  if (driver.isSetupAndCommunicating()) {
+    Serial.println("✓ TMC2209 UART OK");
+    Serial.print("  Version: 0x");
+    Serial.println(driver.getVersion(), HEX);
+    Serial.print("  RMS Current: ");
+    Serial.print(MOTOR_RMS_CURRENT);
+    Serial.println(" mA");
+  } else {
+    Serial.println("✗ TMC2209 UART FAILED!");
+    Serial.println("  Check:");
+    Serial.println("    - UART TX (GPIO17) → PDN_UART via 1kΩ resistor");
+    Serial.println("    - UART RX (GPIO16) → PDN_UART direct");
+    Serial.println("    - VIO = 3.3V");
+    Serial.println("    - MS1 = GND, MS2 = GND");
+  }
+  
+  // Initialize GPIO pins
+  pinMode(STEP_PIN, OUTPUT);
+  pinMode(DIR_PIN, OUTPUT);
+  pinMode(EN_PIN, OUTPUT);
+  
+  digitalWrite(STEP_PIN, LOW);
+  digitalWrite(DIR_PIN, LOW);    // Forward direction
+  digitalWrite(EN_PIN, LOW);     // Enable driver (active LOW)
+  
+  Serial.println("✓ GPIO initialized");
+  Serial.println("  STEP: GPIO12");
+  Serial.println("  DIR:  GPIO13");
+  Serial.println("  EN:   GPIO4 (shared)");
+  Serial.println("\nCommands:");
+  Serial.println("  start fill <mL/min>");
+  Serial.println("  start discharge <mL/min>");
+  Serial.println("  stop");
+  Serial.println("  status");
+  Serial.println("  reset");
+  Serial.println();
+}
+
+// ============================================================================
+// MAIN LOOP
+// ============================================================================
+void loop() {
+  // Handle stepping
+  if (pump_running) {
+    do_stepping();
+    track_volume();
+  }
+  
+  // Handle commands
+  handle_serial_commands();
+}
+
+// ============================================================================
+// STEPPING LOGIC
+// ============================================================================
+void do_stepping() {
+  uint32_t current_time = micros();
+  
+  // Check if it's time to toggle the step pin
+  if (current_time - last_step_time >= step_interval_us) {
+    step_pin_state = !step_pin_state;
+    digitalWrite(STEP_PIN, step_pin_state);
+    last_step_time = current_time;
+  }
+}
+
+// ============================================================================
+// VOLUME TRACKING
+// ============================================================================
+void track_volume() {
+  static uint32_t last_volume_update = 0;
+  uint32_t elapsed = millis() - last_volume_update;
+  
+  if (elapsed >= 1000) {
+    // Volume = (flow rate) × (time elapsed)
+    float volume_increment = (target_flow_rate / 60.0) * (elapsed / 1000.0);
+    total_volume_dispensed += volume_increment;
+    last_volume_update = millis();
+  }
+}
+
+// ============================================================================
+// FLOW RATE CONTROL
+// ============================================================================
+void set_flow_rate(float ml_per_min, bool fill_direction) {
+  if (ml_per_min <= 0) {
+    stop_pump();
+    return;
+  }
+
+  target_flow_rate = ml_per_min;
+  pump_direction_fill = fill_direction;
+
+  // Set direction pin: LOW = fill (forward), HIGH = discharge (reverse)
+  digitalWrite(DIR_PIN, fill_direction ? LOW : HIGH);
+
+  // Calculate step interval
+  // steps/sec = (mL/min) × (steps/mL) / 60
+  // We need to toggle pin twice per step (HIGH then LOW)
+  // So interval = 1,000,000 / (steps/sec × 2)
+  float steps_per_second = (ml_per_min * STEPS_PER_ML) / 60.0;
+  step_interval_us = (uint32_t)(500000.0 / steps_per_second);  // Divide by 2 for toggle interval
+
+  // Check minimum interval (ESP32 can handle very fast toggling, but 2µs is reasonable minimum)
+  if (step_interval_us < 2) {
+    Serial.print("✗ Flow rate too high! Max: ");
+    float max_flow = (500000.0 / 2.0) * 60.0 / STEPS_PER_ML;
+    Serial.print(max_flow, 2);
+    Serial.println(" mL/min");
+    return;
+  }
+
+  // Start stepping
+  pump_running = true;
+  last_step_time = micros();
+  step_pin_state = LOW;
+  digitalWrite(STEP_PIN, LOW);
+
+  Serial.print("✓ Pump ");
+  Serial.print(fill_direction ? "FILL" : "DISCHARGE");
+  Serial.print(" started: ");
+  Serial.print(ml_per_min, 2);
+  Serial.print(" mL/min (");
+  Serial.print(steps_per_second, 1);
+  Serial.print(" steps/sec, ");
+  Serial.print(step_interval_us);
+  Serial.println(" µs toggle interval)");
+}
+
+void stop_pump() {
+  pump_running = false;
+  target_flow_rate = 0.0;
+  digitalWrite(STEP_PIN, LOW);
+  Serial.println("✓ Pump stopped");
+}
+
+// ============================================================================
+// SERIAL COMMANDS
+// ============================================================================
+void handle_serial_commands() {
+  if (!Serial.available()) return;
+  
+  String cmd = Serial.readStringUntil('\n');
+  cmd.trim();
+  
+  if (cmd.startsWith("start fill ")) {
+    float flow_rate = cmd.substring(11).toFloat();
+    if (flow_rate > 0) {
+      set_flow_rate(flow_rate, true);  // true = fill direction
+    } else {
+      Serial.println("✗ Invalid flow rate");
+    }
+  }
+  else if (cmd.startsWith("start discharge ")) {
+    float flow_rate = cmd.substring(16).toFloat();
+    if (flow_rate > 0) {
+      set_flow_rate(flow_rate, false);  // false = discharge direction
+    } else {
+      Serial.println("✗ Invalid flow rate");
+    }
+  }
+  else if (cmd == "stop") {
+    stop_pump();
+  }
+  else if (cmd == "status") {
+    print_status();
+  }
+  else if (cmd == "reset") {
+    total_volume_dispensed = 0.0;
+    Serial.println("✓ Volume reset");
+  }
+  else if (cmd == "help") {
+    Serial.println("\nCommands:");
+    Serial.println("  start fill <mL/min>      - Start pump (fill/draw water)");
+    Serial.println("  start discharge <mL/min> - Start pump (discharge/expel water)");
+    Serial.println("  stop                     - Stop pump");
+    Serial.println("  status                   - Show status");
+    Serial.println("  reset                    - Reset volume");
+    Serial.println("  help                     - Show this help");
+  }
+  else if (cmd.length() > 0) {
+    Serial.println("✗ Unknown command (type 'help')");
+  }
+}
+
+void print_status() {
+  Serial.println("\n╔═══════════════════════════════╗");
+  Serial.println("║      PUMP STATUS              ║");
+  Serial.println("╠═══════════════════════════════╣");
+
+  Serial.print("║ Running:       ");
+  Serial.println(pump_running ? "YES            ║" : "NO             ║");
+
+  Serial.print("║ Direction:     ");
+  Serial.println(pump_direction_fill ? "FILL           ║" : "DISCHARGE      ║");
+
+  Serial.print("║ Flow rate:     ");
+  Serial.print(target_flow_rate, 2);
+  Serial.println(" mL/min  ║");
+
+  Serial.print("║ Volume:        ");
+  Serial.print(total_volume_dispensed, 2);
+  Serial.println(" mL      ║");
+
+  Serial.print("║ Step interval: ");
+  Serial.print(step_interval_us);
+  Serial.println(" µs       ║");
+
+  Serial.println("╚═══════════════════════════════╝\n");
+}
