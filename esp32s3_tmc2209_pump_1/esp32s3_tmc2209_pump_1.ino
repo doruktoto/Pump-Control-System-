@@ -32,7 +32,7 @@
 #define DRIVER_ADDRESS 0b00     // MS1=GND, MS2=GND for Driver 1
 #define R_SENSE 0.11f           // Sense resistor (0.11Ω typical)
 #define MOTOR_RMS_CURRENT 800   // Motor RMS current in mA (adjust for your motor)
-#define MICROSTEPS 54           // Microstepping mode
+#define MICROSTEPS 64           // Microstepping mode
 
 // ============================================================================
 // SYRINGE PUMP CALIBRATION
