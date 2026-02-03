@@ -23,8 +23,8 @@
 #define DIR_PIN 13          // GPIO13 - Stepper DIR signal
 #define EN_PIN 4            // GPIO4 - TMC2209 Enable (LOW = enabled, Shared)
 
-#define UART_TX 17          // GPIO17 - UART TX (Shared for all drivers)
-#define UART_RX 16          // GPIO16 - UART RX (Shared for all drivers)
+#define UART_TX 17          // GPIO17 - U1TXD (Shared for all drivers)
+#define UART_RX 18          // GPIO18 - U1RXD (Shared for all drivers)
 
 // ============================================================================
 // TMC2209 CONFIGURATION
@@ -32,19 +32,19 @@
 #define DRIVER_ADDRESS 0b00     // MS1=GND, MS2=GND for Driver 1
 #define R_SENSE 0.11f           // Sense resistor (0.11Ω typical)
 #define MOTOR_RMS_CURRENT 800   // Motor RMS current in mA (adjust for your motor)
-#define MICROSTEPS 64           // Microstepping mode
+#define MICROSTEPS 16           // Microstepping mode — 256 did not take effect, see setup() readback
 
 // ============================================================================
 // SYRINGE PUMP CALIBRATION
 // ============================================================================
-#define STEPS_PER_ML 	11450*4    // CALIBRATED AFTER BENCHMARKING
+#define STEPS_PER_ML 	22900   // CALIBRATED AFTER BENCHMARKING @ 16 microsteps
 // Calculate: (200 steps/rev × 16 microsteps) / (2mm pitch × 165.13 mm² area)
 
 // ============================================================================
 // GLOBAL OBJECTS
 // ============================================================================
-// ESP32 has multiple hardware serial ports - use Serial2
-HardwareSerial & serial_stream = Serial2;
+// GPIO17/18 are UART1 on ESP32-S3
+HardwareSerial & serial_stream = Serial1;
 TMC2209 driver;
 
 // ============================================================================
@@ -69,19 +69,23 @@ void setup() {
   delay(1000);  // Give Serial time to initialize
   Serial.println("\n=== ESP32-S3 Syringe Pump ===");
   
-  // Initialize TMC2209 UART on Serial2
-  // ESP32 Serial2: default RX=16, TX=17 (matches your wiring!)
-  serial_stream.begin(115200, SERIAL_8N1, UART_RX, UART_TX);
-  driver.setup(serial_stream, 115200, TMC2209::SERIAL_ADDRESS_0);
-  
+  // EN pin must be LOW (driver enabled) before UART will respond
+  pinMode(EN_PIN, OUTPUT);
+  digitalWrite(EN_PIN, LOW);
+
+  // Initialize TMC2209 UART on Serial1 (GPIO17 TX, GPIO18 RX)
+  // Use ESP32 5-arg overload — lets the library call begin() with correct pins
+  driver.setup(serial_stream, 115200, TMC2209::SERIAL_ADDRESS_0, UART_RX, UART_TX);
+  delay(100);  // Allow driver to respond
+
   // Configure TMC2209
-  driver.setRunCurrent(MOTOR_RMS_CURRENT);
+  driver.setRMSCurrent(MOTOR_RMS_CURRENT, R_SENSE);
   driver.setMicrostepsPerStep(MICROSTEPS);
+  // Oscillation confirmed mechanical (period = 1 leadscrew revolution).
+  // CoolStep and StealthChop re-enabled — driver settings are not the cause.
   driver.enableCoolStep();
   driver.enableStealthChop();
   driver.enable();
-  
-  delay(100);
   
   // Verify UART communication
   if (driver.isSetupAndCommunicating()) {
@@ -91,23 +95,41 @@ void setup() {
     Serial.print("  RMS Current: ");
     Serial.print(MOTOR_RMS_CURRENT);
     Serial.println(" mA");
+    Serial.print("  Microsteps (requested): ");
+    Serial.println(MICROSTEPS);
+    Serial.print("  Microsteps (readback):  ");
+    Serial.println(driver.getMicrostepsPerStep());
   } else {
     Serial.println("✗ TMC2209 UART FAILED!");
+
+    // Raw UART diagnostic — sends a TMC2209 sync byte and dumps whatever comes back
+    while (serial_stream.available()) serial_stream.read(); // flush
+    serial_stream.write(0xA5);                              // sync nibble
+    serial_stream.flush();
+    delay(50);
+    Serial.print("  Raw RX after 0xA5: ");
+    int rx_count = 0;
+    while (serial_stream.available() && rx_count < 10) {
+      Serial.print(serial_stream.read(), HEX);
+      Serial.print(" ");
+      rx_count++;
+    }
+    Serial.println(rx_count == 0 ? "none (no bytes received)" : "");
+
     Serial.println("  Check:");
-    Serial.println("    - UART TX (GPIO17) → PDN_UART via 1kΩ resistor");
-    Serial.println("    - UART RX (GPIO16) → PDN_UART direct");
-    Serial.println("    - VIO = 3.3V");
+    Serial.println("    - VIO = 3.3V (measure with multimeter)");
+    Serial.println("    - TX (GPIO17) → TMC RX");
+    Serial.println("    - RX (GPIO18) → TMC TX");
+    Serial.println("    - PDN_UART disconnected or floating");
     Serial.println("    - MS1 = GND, MS2 = GND");
   }
   
-  // Initialize GPIO pins
+  // Initialize remaining GPIO pins (EN already set above)
   pinMode(STEP_PIN, OUTPUT);
   pinMode(DIR_PIN, OUTPUT);
-  pinMode(EN_PIN, OUTPUT);
-  
+
   digitalWrite(STEP_PIN, LOW);
   digitalWrite(DIR_PIN, LOW);    // Forward direction
-  digitalWrite(EN_PIN, LOW);     // Enable driver (active LOW)
   
   Serial.println("✓ GPIO initialized");
   Serial.println("  STEP: GPIO12");
