@@ -1,8 +1,8 @@
 # Syringe Pump Test Bench — Software Development Document
 
-**Version:** 1.0
-**Date:** 2026-02-03
-**Status:** Phase 1 Complete — Single-Pump Prototype
+**Version:** 1.1
+**Date:** 2026-02-04
+**Status:** Phase 2 Complete — 5-Channel Serial Control
 **Source Design Doc:** `syringe_pump_testbench_design.md`
 
 ---
@@ -18,14 +18,14 @@ This document covers the firmware and software deliverables for the 5-channel sy
 | Phase | Description | Status |
 |-------|-------------|--------|
 | 1 | Single-pump prototype — TMC2209 + serial control | **Complete** |
-| 2 | Multi-pump hardware + addressing | Pending | 
-| 3 | WiFi web interface + WebSocket | Pending | 
-| 4 | Clog detection algorithm | Pending | 
-| 5 | Data logging, SD card, CSV export | Pending | 
+| 2 | Multi-pump serial control (5 channels, step/dir) | **Complete** |
+| 3 | WiFi web interface + WebSocket | Pending |
+| 4 | Clog detection via external current sensor | Pending |
+| 5 | Data logging, SD card, CSV export, sensor integration | Pending |
 
 ---
 
-## 3. Current Firmware — `esp32s3_tmc2209_pump_1.ino`
+## 3. Current Firmware — `src/main_pump.ino`
 
 ### 3.1 Target Platform
 
@@ -38,54 +38,70 @@ This document covers the firmware and software deliverables for the 5-channel sy
 
 ### 3.2 Pin Mapping
 
+All five TMC2209 drivers are in step/dir mode. EN is shared; each driver has its own STEP and DIR line.
+
 | Signal | GPIO | Notes |
 |--------|------|-------|
-| STEP | 12 | Driver 1 step pulse |
-| DIR | 13 | Driver 1 direction |
+| STEP 1 | 12 | Driver 1 step pulse |
+| DIR 1 | 13 | Driver 1 direction |
+| STEP 2 | 14 | Driver 2 step pulse |
+| DIR 2 | 15 | Driver 2 direction |
+| STEP 3 | 10 | Driver 3 step pulse |
+| DIR 3 | 11 | Driver 3 direction |
+| STEP 4 | 9 | Driver 4 step pulse |
+| DIR 4 | 3 | Driver 4 direction |
+| STEP 5 | 6 | Driver 5 step pulse |
+| DIR 5 | 5 | Driver 5 direction |
 | EN | 4 | Active-LOW, shared across all drivers |
-| UART TX | 17 | Shared UART bus to TMC2209 PDN_UART (via 1kΩ) |
-| UART RX | 16 | Shared UART bus from TMC2209 PDN_UART (direct) |
 
 ### 3.3 TMC2209 Configuration
 
+No UART communication is used. Each driver runs in step/dir mode; current and microstepping are set on the driver board hardware.
+
 | Parameter | Value | Notes |
 |-----------|-------|-------|
-| UART Baud | 115200 | Serial2 hardware UART |
-| Driver Address | 0b00 | MS1=GND, MS2=GND |
 | Sense Resistor | 0.11 Ω | TMC2209 V3.0 default |
-| RMS Current | 800 mA | Adjust per motor datasheet |
-| Microsteps | 54 | Non-standard; verified empirically |
-| StealthChop | Enabled | Silent stepping |
-| CoolStep | Enabled | Automatic current reduction at low load |
-
-> **Note:** The design document lists 9600 baud and 16 microsteps as defaults. The actual firmware uses 115200 baud and 54 microsteps based on driver behaviour observed during commissioning.
+| RMS Current | Per driver | Set via VREF trim pot on each driver board |
+| Microsteps | 16 | Set via MS1/MS2 pins on each driver |
+| StealthChop | Enabled | Default in step/dir mode |
 
 ### 3.4 Calibration
 
 | Parameter | Design Estimate | Firmware Value | Source |
 |-----------|-----------------|----------------|--------|
-| Steps/mL | 9,692 | **45,800** (`11450 × 4`) | Empirical bench calibration |
+| Steps/mL | 9,692 | **22,900** | Empirical bench calibration @ 16 microsteps |
 | Syringe ID | 14.5 mm (10 mL Luer-Lock) | — | Per BOM |
 | Lead Screw Pitch | 2 mm (T8) | — | Per BOM |
 
-The `STEPS_PER_ML` value was determined by dispensing a known volume and measuring actual output. The large deviation from the theoretical value (×4.7) is consistent with the non-standard microstepping setting (54 vs 16).
+The `STEPS_PER_ML` value was determined by dispensing a known volume and measuring actual output.
 
 ### 3.5 Serial Command Interface
 
-All control is currently via USB Serial (115200 baud).
+All control is via USB Serial (115200 baud). A single command can target one, several, or all pumps simultaneously.
 
 | Command | Syntax | Action |
 |---------|--------|--------|
-| Start fill | `start fill <mL/min>` | Run pump forward at target rate |
-| Start discharge | `start discharge <mL/min>` | Run pump reverse at target rate |
-| Stop | `stop` | Halt stepping, hold position |
-| Status | `status` | Print running state, direction, flow rate, volume, step interval |
-| Reset | `reset` | Zero the volume counter |
+| Start fill | `start fill <pumps> <mL/min>` | Run selected pumps forward at target rate |
+| Start discharge | `start discharge <pumps> <mL/min>` | Run selected pumps reverse at target rate |
+| Stop | `stop [pumps]` | Halt selected pumps (default: all) |
+| Status | `status` | Print state of all 5 pumps |
+| Reset | `reset [pumps]` | Zero volume counter(s) (default: all) |
 | Help | `help` | List all commands |
+
+`<pumps>` accepts `all`, a single number (`1`–`5`), or a comma-separated list (`1,2,3`).
+
+**Examples:**
+```
+start fill all 2.0        — fill all pumps at 2 mL/min
+start discharge 1,3 1.5   — discharge pumps 1 & 3 at 1.5 mL/min
+stop 2                    — stop pump 2 only
+stop                      — stop all pumps
+reset 1,2                 — zero volume on pumps 1 and 2
+```
 
 ### 3.6 Stepping Implementation
 
-Flow rate is converted to a fixed toggle interval on the STEP pin:
+Flow rate is converted to a fixed toggle interval on each pump's STEP pin:
 
 ```
 steps/sec  = (mL/min × STEPS_PER_ML) / 60
@@ -93,22 +109,21 @@ interval   = 500,000 µs / steps/sec      (half-period for HIGH/LOW toggle)
 ```
 
 - Minimum toggle interval enforced: **2 µs**
-- Volume is accumulated every 1 s using `flow_rate × elapsed_time`, not step counting. This means the reported volume tracks the *commanded* rate, not actual dispensed volume.
+- Volume is accumulated every 1 s per pump using `flow_rate × elapsed_time`. This tracks the *commanded* rate, not actual dispensed volume.
 
 ### 3.7 What Is Not Yet Implemented
 
-The following features from the design document are absent in the current firmware:
+The following features are absent in the current firmware:
 
-- Multi-pump control (only Driver 1 is addressed)
 - WiFi / AsyncWebServer / WebSocket
 - SPIFFS web UI
-- TMC2209 current readback (CS_ACTUAL / SG_RESULT registers are not polled)
+- External current sensor integration (per channel)
+- Pressure sensor integration
 - Clog detection algorithm
 - SD card data logging
 - Emergency stop GPIO handler
 - Watchdog timer
 - Over-travel / end-stop handling
-- Pressure sensor ADC reads
 
 ---
 
@@ -150,7 +165,7 @@ Tests performed against a **2.000 mL/min** set-point using an SLF3S-1300 flow se
 | CV | 10.93% | 8.18% | −2.75 pp |
 | Std Dev | 0.185 | 0.164 | −0.021 |
 
-Test 2 is on-target. The systematic under-delivery in Test 1 was resolved between runs — the change that fixed it should be documented before moving to multi-pump.
+Test 2 is on-target. The systematic under-delivery in Test 1 was resolved between runs — the change that fixed it should be documented.
 
 ### 4.4 Analysis Notes
 
@@ -161,38 +176,32 @@ Test 2 is on-target. The systematic under-delivery in Test 1 was resolved betwee
 
 ## 5. Planned Software Work
 
-### 5.1 Phase 2 — Multi-Pump Addressing
-
-- Extend pin map for Drivers 2–5 (STEP/DIR per design doc)
-- Implement per-driver address selection (MS1/MS2 truth table)
-- Resolve Driver 5 address conflict (see design doc §UART Addressing); consider second UART or software serial
-- Verify UART communication with all 5 drivers sequentially
-
-### 5.2 Phase 3 — Web Interface
+### 5.1 Phase 3 — Web Interface
 
 - Serve `index.html` from SPIFFS
 - AsyncWebServer for HTTP; WebSocketsServer for real-time push at 10 Hz
-- Dashboard: per-pump flow rate input, start/stop, current display, volume counter, status badge
-- Chart.js graphs for current and flow history
+- Dashboard: per-pump flow rate input, start/stop, volume counter, status badge
+- Chart.js graphs for flow history
 - Emergency-stop-all button
 
-### 5.3 Phase 4 — Clog Detection
+### 5.2 Phase 4 — Clog Detection
 
-- Poll CS_ACTUAL register via UART at 100 ms intervals
+- Read motor current via external current sensor (ADC) per channel
 - Compute moving-average baseline current per channel
 - Flag clog when current exceeds baseline + 2σ for N consecutive samples
 - Flag leak when current drops below baseline − 20% sustained
-- Generate WebSocket alert; optionally auto-stop affected channel
+- Auto-stop affected channel on clog
 - Tune thresholds against artificial-clog bench tests (pinch tubing)
 
-### 5.4 Phase 5 — Logging & Hardening
+### 5.3 Phase 5 — Logging, Sensors & Hardening
 
-- SD card write: timestamped CSV (epoch, flow_rate, current, volume, status)
+- **External current sensor** ADC reads (per channel) — required for clog/load monitoring
+- **Pressure sensor** ADC reads — flow verification and end-of-stroke detection
+- SD card write: timestamped CSV (epoch, flow_rate, current, pressure, volume, status)
 - Export endpoint on web interface
 - Replace commanded-volume accumulation with step-counted volume
 - Add watchdog timer
 - Add emergency-stop GPIO interrupt handler
-- Pressure sensor ADC reads (if hardware fitted)
 
 ---
 
@@ -200,11 +209,9 @@ Test 2 is on-target. The systematic under-delivery in Test 1 was resolved betwee
 
 | Item | Design Doc | Actual Firmware | Action |
 |------|------------|-----------------|--------|
-| UART baud | 9600 | 115200 | Update design doc |
-| Microsteps | 16 | 54 | Update design doc; document why |
-| Steps/mL | 9,692 (calc) | 45,800 (empirical) | Correct; recalc is consistent with 54 microsteps |
+| Microsteps | 16 | 16 | Resolved |
+| Steps/mL | 9,692 (calc) | 22,900 (empirical) | Empirical value in use |
 | Volume tracking | Step-counted | Time × commanded rate | Tracked as Phase 5 item |
-| Current readback | Polled every 100 ms | Not implemented | Phase 4 |
 
 ---
 
@@ -212,21 +219,19 @@ Test 2 is on-target. The systematic under-delivery in Test 1 was resolved betwee
 
 | Library | Purpose | Source |
 |---------|---------|--------|
-| TMC2209 | UART driver communication | Arduino Library Manager |
 | (future) AccelStepper | Smooth motion profiles | Arduino Library Manager |
 | (future) AsyncWebServer | HTTP server | Arduino Library Manager |
 | (future) WebSocketsServer | Real-time push | Arduino Library Manager |
 | (future) ArduinoJson | JSON command/response | Arduino Library Manager |
 | (future) SPIFFS | Web UI file serving | ESP32 core |
 
-> The current firmware does **not** use AccelStepper. Stepping is a bare GPIO toggle loop. AccelStepper (or equivalent) will be needed in later phases if ramp-up/ramp-down profiles are required.
+> The current firmware does **not** use any external libraries. Stepping is bare GPIO toggle per pump. AccelStepper (or equivalent) will be needed in later phases if ramp-up/ramp-down profiles are required.
 
 ---
 
 ## 8. References
 
 - Parent design document: `syringe_pump_testbench_design.md`
-- Firmware source: `esp32s3_tmc2209_pump_1/esp32s3_tmc2209_pump_1.ino`
+- Firmware source: `src/main_pump.ino`
 - Test data: `260203-11:00-Test-2mL/min.edf`, `260203-11:50-Test-2mL.edf`
 - TMC2209 datasheet: https://www.trinamic.com/products/integrated-circuits/details/tmc2209-la/
-- TMCStepper Arduino library: https://github.com/teemuatlut/TMCStepper
