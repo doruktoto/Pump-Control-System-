@@ -31,7 +31,7 @@
 // ============================================================================
 #define DRIVER_ADDRESS 0b00     // MS1=GND, MS2=GND for Driver 1
 #define R_SENSE 0.11f           // Sense resistor (0.11Ω typical)
-#define MOTOR_RMS_CURRENT 800   // Motor RMS current in mA (adjust for your motor)
+#define MOTOR_RMS_CURRENT 1200  // Motor RMS current in mA (adjust for your motor)
 #define MICROSTEPS 16           // Microstepping mode — 256 did not take effect, see setup() readback
 
 // ============================================================================
@@ -39,6 +39,14 @@
 // ============================================================================
 #define STEPS_PER_ML 	22900   // CALIBRATED AFTER BENCHMARKING @ 16 microsteps
 // Calculate: (200 steps/rev × 16 microsteps) / (2mm pitch × 165.13 mm² area)
+
+// ============================================================================
+// CLOG GUARD CONFIGURATION
+// ============================================================================
+#define CLOG_POLL_MS            200     // Poll PWM_SCALE every 200ms
+#define CLOG_BASELINE_MS        5000    // Collect baseline for 5s after pump starts
+#define CLOG_RATIO              1.5f    // Trigger if PWM > baseline_max × this
+#define CLOG_CONSECUTIVE        3       // Consecutive high polls to trigger (600ms)
 
 // ============================================================================
 // GLOBAL OBJECTS
@@ -59,6 +67,15 @@ bool pump_direction_fill = true;    // true = fill (forward), false = discharge 
 uint32_t step_interval_us = 0;      // Microseconds between steps
 uint32_t last_step_time = 0;        // Last step timestamp
 bool step_pin_state = LOW;          // Current step pin state
+
+// Clog guard
+enum ClogState { CLOG_IDLE, CLOG_BASELINE, CLOG_MONITORING };
+ClogState clog_state          = CLOG_IDLE;
+uint8_t   pwm_baseline_max    = 0;
+uint32_t  clog_baseline_start_ms = 0;
+uint8_t   clog_consecutive_high  = 0;
+uint32_t  last_pwm_poll_ms    = 0;
+uint8_t   pwm_last_reading    = 0;      // Last PWM_SCALE value — shown in status
 
 // ============================================================================
 // SETUP
@@ -81,10 +98,10 @@ void setup() {
   // Configure TMC2209
   driver.setRMSCurrent(MOTOR_RMS_CURRENT, R_SENSE);
   driver.setMicrostepsPerStep(MICROSTEPS);
-  // Oscillation confirmed mechanical (period = 1 leadscrew revolution).
-  // CoolStep and StealthChop re-enabled — driver settings are not the cause.
-  driver.enableCoolStep();
-  driver.enableStealthChop();
+  // Disable CoolStep: per Trinamic guide it is incompatible with
+  // StallGuard4 / StealthChop-based load sensing.  With CoolStep off the
+  // TMC2209 defaults to StealthChop, where getPwmScaleSum() reflects load.
+  driver.disableCoolStep();
   driver.enable();
   
   // Verify UART communication
@@ -141,6 +158,7 @@ void setup() {
   Serial.println("  stop");
   Serial.println("  status");
   Serial.println("  reset");
+  Serial.println("  Clog guard auto-starts with pump; tune via CLOG_* defines");
   Serial.println();
 }
 
@@ -148,10 +166,11 @@ void setup() {
 // MAIN LOOP
 // ============================================================================
 void loop() {
-  // Handle stepping
+  // Handle stepping and clog guard
   if (pump_running) {
     do_stepping();
     track_volume();
+    clog_guard_poll();
   }
   
   // Handle commands
@@ -184,6 +203,68 @@ void track_volume() {
     float volume_increment = (target_flow_rate / 60.0) * (elapsed / 1000.0);
     total_volume_dispensed += volume_increment;
     last_volume_update = millis();
+  }
+}
+
+// ============================================================================
+// CLOG GUARD
+// ============================================================================
+void clog_guard_start() {
+  clog_state = CLOG_BASELINE;
+  pwm_baseline_max = 0;
+  clog_baseline_start_ms = millis();
+  clog_consecutive_high = 0;
+  last_pwm_poll_ms = millis();
+  Serial.println("  Clog guard: baseline phase...");
+}
+
+void clog_guard_stop() {
+  clog_state = CLOG_IDLE;
+}
+
+void clog_guard_poll() {
+  if (clog_state == CLOG_IDLE) return;
+
+  uint32_t now = millis();
+  if (now - last_pwm_poll_ms < CLOG_POLL_MS) return;
+  last_pwm_poll_ms = now;
+
+  uint8_t pwm = driver.getPwmScaleSum();
+  pwm_last_reading = pwm;
+  int16_t pwm_auto = driver.getPwmScaleAuto();
+  uint32_t tstep = driver.getInterstepDuration();
+  Serial.print("PWM:");
+  Serial.print(pwm);
+  Serial.print(" AUTO:");
+  Serial.print(pwm_auto);
+  Serial.print(" TSTEP:");
+  Serial.println(tstep);
+
+  if (clog_state == CLOG_BASELINE) {
+    if (pwm > pwm_baseline_max) pwm_baseline_max = pwm;
+    if (now - clog_baseline_start_ms >= CLOG_BASELINE_MS) {
+      clog_state = CLOG_MONITORING;
+      Serial.print("  Clog guard: monitoring (baseline max PWM = ");
+      Serial.print(pwm_baseline_max);
+      Serial.println(")");
+    }
+  }
+  else if (clog_state == CLOG_MONITORING) {
+    uint16_t threshold = (uint16_t)(pwm_baseline_max * CLOG_RATIO);
+    if (threshold > 255) threshold = 255;
+    if (pwm > threshold) {
+      if (++clog_consecutive_high >= CLOG_CONSECUTIVE) {
+        Serial.print("✗ CLOG DETECTED — PWM=");
+        Serial.print(pwm);
+        Serial.print(" (threshold=");
+        Serial.print(threshold);
+        Serial.println(")");
+        stop_pump();
+        return;
+      }
+    } else {
+      clog_consecutive_high = 0;
+    }
   }
 }
 
@@ -233,12 +314,14 @@ void set_flow_rate(float ml_per_min, bool fill_direction) {
   Serial.print(" steps/sec, ");
   Serial.print(step_interval_us);
   Serial.println(" µs toggle interval)");
+  clog_guard_start();
 }
 
 void stop_pump() {
   pump_running = false;
   target_flow_rate = 0.0;
   digitalWrite(STEP_PIN, LOW);
+  clog_guard_stop();
   Serial.println("✓ Pump stopped");
 }
 
@@ -313,6 +396,15 @@ void print_status() {
   Serial.print("║ Step interval: ");
   Serial.print(step_interval_us);
   Serial.println(" µs       ║");
+
+  Serial.print("║ PWM_SCALE:     ");
+  Serial.print(pwm_last_reading);
+  Serial.println("               ║");
+
+  Serial.print("║ Clog guard:    ");
+  if (clog_state == CLOG_IDLE)          Serial.println("OFF            ║");
+  else if (clog_state == CLOG_BASELINE) Serial.println("BASELINE       ║");
+  else                                  Serial.println("MONITORING     ║");
 
   Serial.println("╚═══════════════════════════════╝\n");
 }
