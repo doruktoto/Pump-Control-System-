@@ -18,10 +18,10 @@ This document covers the firmware and software deliverables for the 5-channel sy
 | Phase | Description | Status |
 |-------|-------------|--------|
 | 1 | Single-pump prototype — TMC2209 + serial control | **Complete** |
-| 2 | Multi-pump hardware + addressing | Pending |
-| 3 | WiFi web interface + WebSocket | Pending |
-| 4 | Clog detection algorithm | Pending |
-| 5 | Data logging, SD card, CSV export | Pending |
+| 2 | Multi-pump hardware + addressing | Pending | 
+| 3 | WiFi web interface + WebSocket | Pending | 
+| 4 | Clog detection algorithm | Pending | 
+| 5 | Data logging, SD card, CSV export | Pending | 
 
 ---
 
