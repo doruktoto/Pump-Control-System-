@@ -1,5 +1,6 @@
-// Multi-Pump Syringe Bench — ESP32-S3 + 5× TMC2209 (step/dir mode)
-// No UART used; current is set per-driver via the VREF trim pot.
+// Multi-Pump Syringe Bench — ESP32-S3 + 5× TMC2209
+// Based on single-pump working code.  UART setup is attempted but not required;
+// motors are driven via step/dir GPIO regardless of UART status.
 // All control via USB Serial.  Single command can target any subset of pumps.
 //
 // Arduino IDE board settings:
@@ -8,20 +9,39 @@
 //   Flash Size:      4MB (32Mb)
 //   Partition:       Default 4MB with spiffs
 
+#include <TMC2209.h>
+
 // ============================================================================
-// PIN MAP
+// PIN DEFINITIONS (ESP32-S3)
 // ============================================================================
 #define NUM_PUMPS  5
-#define EN_PIN     4          // Active-LOW, shared across all drivers
+#define EN_PIN     4            // Active-LOW, shared across all drivers
 
-//                             Pump:  1   2   3   4   5
-static const uint8_t STEP_PINS[] =  {12, 14, 10,  9,  6};
-static const uint8_t DIR_PINS[]  =  {13, 15, 11,  3,  5};
+//                              Pump:  1   2   3   4   5
+static const uint8_t STEP_PINS[] =   {12, 14, 10,  9,  6};
+static const uint8_t DIR_PINS[]  =   {13, 15, 11,  3,  5};
+
+#define UART_TX 17              // GPIO17 - UART TX
+#define UART_RX 16              // GPIO16 - UART RX
+
+// ============================================================================
+// TMC2209 CONFIGURATION
+// ============================================================================
+#define DRIVER_ADDRESS 0b00     // MS1=GND, MS2=GND
+#define R_SENSE 0.11f           // Sense resistor (0.11Ω typical)
+#define MOTOR_RMS_CURRENT 800   // Motor RMS current in mA (adjust per motor)
+#define MICROSTEPS 16           // Microstepping mode
 
 // ============================================================================
 // CALIBRATION
 // ============================================================================
-#define STEPS_PER_ML  22900   // Empirical @ 16 microsteps
+#define STEPS_PER_ML  22900     // Empirical @ 16 microsteps
+
+// ============================================================================
+// TMC2209 OBJECTS  (UART best-effort; stepping works without it)
+// ============================================================================
+HardwareSerial & serial_stream = Serial2;
+TMC2209 driver;
 
 // ============================================================================
 // PER-PUMP STATE
@@ -44,14 +64,33 @@ Pump pumps[NUM_PUMPS];
 // ============================================================================
 void setup() {
   Serial.begin(115200);
-  delay(500);
+  delay(1000);
   Serial.println("\n=== ESP32-S3 Multi-Pump Bench (5 channels) ===\n");
 
-  // Enable all drivers (active-LOW)
-  pinMode(EN_PIN, OUTPUT);
-  digitalWrite(EN_PIN, LOW);
+  // --- TMC2209 UART init (best-effort; stepping works without it) ---
+  serial_stream.begin(115200, SERIAL_8N1, UART_RX, UART_TX);
+  driver.setup(serial_stream, 115200, TMC2209::SERIAL_ADDRESS_0);
 
-  // Init all STEP / DIR pins
+  driver.setRunCurrent(MOTOR_RMS_CURRENT);
+  driver.setMicrostepsPerStep(MICROSTEPS);
+  driver.enableCoolStep();
+  driver.enableStealthChop();
+  driver.enable();
+
+  delay(100);
+
+  if (driver.isSetupAndCommunicating()) {
+    Serial.println("✓ TMC2209 UART OK");
+    Serial.print("  Version: 0x");
+    Serial.println(driver.getVersion(), HEX);
+  } else {
+    Serial.println("✗ TMC2209 UART not connected — stepping via GPIO only");
+  }
+
+  // --- GPIO init ---
+  pinMode(EN_PIN, OUTPUT);
+  digitalWrite(EN_PIN, LOW);     // enable all drivers (active-LOW)
+
   for (int i = 0; i < NUM_PUMPS; i++) {
     pinMode(STEP_PINS[i], OUTPUT);
     pinMode(DIR_PINS[i],  OUTPUT);
@@ -59,7 +98,7 @@ void setup() {
     digitalWrite(DIR_PINS[i],  LOW);
   }
 
-  Serial.println("Pin map:");
+  Serial.println("\nPin map:");
   Serial.println("  Pump  STEP    DIR");
   for (int i = 0; i < NUM_PUMPS; i++) {
     Serial.printf("   %d    GPIO%-2d  GPIO%d\n", i + 1, STEP_PINS[i], DIR_PINS[i]);
@@ -132,8 +171,8 @@ void start_pump(int i, float ml_per_min, bool fill) {
   digitalWrite(DIR_PINS[i],  fill ? LOW : HIGH);
   digitalWrite(STEP_PINS[i], LOW);
 
-  Serial.printf("✓ Pump %d  %s  %.2f mL/min  (%.1f steps/s)\n",
-                i + 1, fill ? "FILL" : "DISCHARGE", ml_per_min, sps);
+  Serial.printf("✓ Pump %d  %s  %.2f mL/min  (%.1f steps/s, %d µs interval)\n",
+                i + 1, fill ? "FILL" : "DISCHARGE", ml_per_min, sps, interval);
 }
 
 void stop_pump(int i) {
